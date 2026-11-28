@@ -855,6 +855,33 @@ ServiceFlags nLocalServices = NODE_NETWORK;
     std::terminate();
 };
 
+#ifdef WIN32
+/**
+ * Opt out of EcoQoS (execution speed power throttling, Windows 10 1709+).
+ * Otherwise Windows 11 may run a minimized or background node on the
+ * efficiency cores only, which makes the yescrypt-heavy sync several times
+ * slower.
+ */
+static void DisablePowerThrottling()
+{
+    // Defined here because older MinGW headers lack them.
+    struct ProcessPowerThrottlingState { ULONG Version; ULONG ControlMask; ULONG StateMask; };
+    const int PROCESS_POWER_THROTTLING_INFO_CLASS = 4; // ProcessPowerThrottling
+    const ULONG POWER_THROTTLING_CURRENT_VERSION = 1;
+    const ULONG POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    typedef BOOL (WINAPI *SetProcessInformationFn)(HANDLE, int, LPVOID, DWORD);
+    SetProcessInformationFn setProcessInformation = (SetProcessInformationFn)GetProcAddress(GetModuleHandleA("Kernel32.dll"), "SetProcessInformation");
+    if (setProcessInformation == nullptr) return; // Windows 7 or older
+
+    ProcessPowerThrottlingState state;
+    state.Version = POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = POWER_THROTTLING_EXECUTION_SPEED; // we decide on execution speed...
+    state.StateMask = 0;                                  // ...and it is never throttled
+    setProcessInformation(GetCurrentProcess(), PROCESS_POWER_THROTTLING_INFO_CLASS, &state, sizeof(state));
+}
+#endif
+
 bool AppInitBasicSetup()
 {
     // ********************************************************* Step 1: setup
@@ -877,6 +904,8 @@ bool AppInitBasicSetup()
     typedef BOOL (WINAPI *PSETPROCDEPPOL)(DWORD);
     PSETPROCDEPPOL setProcDEPPol = (PSETPROCDEPPOL)GetProcAddress(GetModuleHandleA("Kernel32.dll"), "SetProcessDEPPolicy");
     if (setProcDEPPol != nullptr) setProcDEPPol(PROCESS_DEP_ENABLE);
+
+    DisablePowerThrottling(); // A failure is non-critical
 #endif
 
     if (!SetupNetworking())
@@ -1405,6 +1434,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
     int64_t nBlockTreeDBCache = nTotalCache / 8;
     nBlockTreeDBCache = std::min(nBlockTreeDBCache, (gArgs.GetBoolArg("-txindex", DEFAULT_TXINDEX) ? nMaxBlockDBAndTxIndexCache : nMaxBlockDBCache) << 20);
     nTotalCache -= nBlockTreeDBCache;
+    // The PoW hash database is read for every header and block; give it its
+    // own share instead of the tiny block index cache.
+    int64_t nHashDBCache = std::min(nTotalCache / 4, nMaxHashDBCache << 20);
+    nTotalCache -= nHashDBCache;
     int64_t nCoinDBCache = std::min(nTotalCache / 2, (nTotalCache / 4) + (1 << 23)); // use 25%-50% of the remainder for disk cache
     nCoinDBCache = std::min(nCoinDBCache, nMaxCoinsDBCache << 20); // cap total coins db cache
     nTotalCache -= nCoinDBCache;
@@ -1412,6 +1445,7 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
     int64_t nMempoolSizeMax = gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000;
     LogPrintf("Cache configuration:\n");
     LogPrintf("* Using %.1fMiB for block index database\n", nBlockTreeDBCache * (1.0 / 1024 / 1024));
+    LogPrintf("* Using %.1fMiB for PoW hash database\n", nHashDBCache * (1.0 / 1024 / 1024));
     LogPrintf("* Using %.1fMiB for chain state database\n", nCoinDBCache * (1.0 / 1024 / 1024));
     LogPrintf("* Using %.1fMiB for in-memory UTXO set (plus up to %.1fMiB of unused mempool space)\n", nCoinCacheUsage * (1.0 / 1024 / 1024), nMempoolSizeMax * (1.0 / 1024 / 1024));
 
@@ -1433,7 +1467,7 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                 delete phashdb;
 
                 pblocktree = new CBlockTreeDB(nBlockTreeDBCache, false, fReset);
-                phashdb = new CHashDB(nBlockTreeDBCache, false, fReset); // TODO: add arugument for CHashDB
+                phashdb = new CHashDB(nHashDBCache, false, fReset);
 
                 if (fReset) {
                     pblocktree->WriteReindexing(true);

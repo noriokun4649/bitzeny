@@ -2465,7 +2465,8 @@ bool ActivateBestChain(CValidationState &state, const CChainParams& chainparams,
 
             bool fInvalidFound = false;
             std::shared_ptr<const CBlock> nullBlockPtr;
-            if (!ActivateBestChainStep(state, chainparams, pindexMostWork, pblock && pblock->GetHash() == pindexMostWork->GetBlockHash() ? pblock : nullBlockPtr, fInvalidFound, connectTrace))
+            const bool fBlockIsMostWork = pblock && phashdb->GetHash(*pblock) == pindexMostWork->GetBlockHash();
+            if (!ActivateBestChainStep(state, chainparams, pindexMostWork, fBlockIsMostWork ? pblock : nullBlockPtr, fInvalidFound, connectTrace))
                 return false;
 
             if (fInvalidFound) {
